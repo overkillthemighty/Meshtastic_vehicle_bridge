@@ -15,7 +15,8 @@
 const int evoRxPin = 10;   // RX from Fortin Evo
 const int evoTxPin = 11;   // TX to Fortin Evo
 const int gpsRxPin = 4;    // RX from GPS Module TX
-const int gpsTxPin = -1;   // GPS TX only, not transmitting to GPS
+const int gpsTxPin = 5;    // Dummy TX for the GPS port: we never transmit, leave this pin unconnected.
+                           // (SoftwareSerial needs a real pin here; -1 makes it write to an invalid register.)
 const int statusLedPin = LED_BUILTIN; // Use the built-in LED
 
 // -----------------------------------------------------------------------------
@@ -26,6 +27,8 @@ const int NONCE_LENGTH = 16;       // Length of nonce string
 const int MAX_COMMAND_PART_LEN = 10; // Estimated max length of command word (e.g., "SETTIME")
 const int MAX_TIMESTAMP_PART_LEN = 15; // Max length of raw timestamp part (e.g., "20240101120000")
 const int MAX_NONCE_PART_LEN = NONCE_LENGTH; // Max length of nonce part in SETTIME
+const int MAX_ARGS_PART_LEN = 14 + 1 + NONCE_LENGTH; // Everything after the command word: "YYYYMMDDHHMMSS,<nonce>"
+const long MAX_TIME_DIFF_MINUTES = 5; // Commands must be within this many minutes of the RTC
 const int MAX_STATUS_RESPONSE_LEN = 30; // Max expected length for Evo status response
 const int MAX_NOTIFICATION_LEN = MAX_STATUS_RESPONSE_LEN + 20; // Max length for outgoing notifications
 const int debugEnabledAddress = 0; // Choose an appropriate address
@@ -74,7 +77,7 @@ bool nonceRequested = false;
 
 // Reusable buffers for string manipulation (reduces stack usage in functions)
 char commandPartBuffer[MAX_COMMAND_PART_LEN + 1];
-char timestampPartBuffer[MAX_TIMESTAMP_PART_LEN + 1];
+char timestampPartBuffer[MAX_ARGS_PART_LEN + 1]; // Holds the timestamp, or "timestamp,nonce" for SETTIME
 char notificationBuffer[MAX_NOTIFICATION_LEN + 1];
 
 // -----------------------------------------------------------------------------
@@ -102,7 +105,9 @@ void processIncomingByte (const byte inByte);
 void process_data (const char * data);
 long getTimeCode();
 bool isDST();
-long formatTime(byte year, byte month, byte day, byte hour, byte minute);
+long minutesSince2000(int year, byte month, byte day, byte hour, byte minute);
+byte daysInMonth(int year, byte month);
+int resolveYearFromLastDigit(int lastDigit);
 
 // -----------------------------------------------------------------------------
 // SETUP
@@ -112,7 +117,9 @@ void setup() {
   Serial.println(F("Vehicle Remote System Starting...")); 
 
   // Read the debugEnabled value from EEPROM
-  debugEnabled = EEPROM.read(debugEnabledAddress);
+  // A blank ATmega EEPROM reads 0xFF, so only an explicit 1 means "on".
+  // Debug output shares the Heltec serial port and would be broadcast on the mesh.
+  debugEnabled = (EEPROM.read(debugEnabledAddress) == 1);
   printDebugPGM(F("Debug Enabled State: "));
   Serial.println(debugEnabled); //prints either 1 or 0
 
@@ -232,7 +239,7 @@ void process_data (const char * data) {
     // Found delimiter
     *delimiterPos = '\0'; // Split the string
     safeStringCopy(commandPartBuffer, startPtr, MAX_COMMAND_PART_LEN + 1); // Safe copy
-    safeStringCopy(timestampPartBuffer, delimiterPos + 1, MAX_TIMESTAMP_PART_LEN + 1); // Safe copy
+    safeStringCopy(timestampPartBuffer, delimiterPos + 1, MAX_ARGS_PART_LEN + 1); // Safe copy
   } else {
     // No delimiter, treat the whole thing as the command part
     safeStringCopy(commandPartBuffer, startPtr, MAX_COMMAND_PART_LEN + 1); // Safe copy
@@ -415,33 +422,37 @@ void processCommand(const char * cmdPart, const char * tsPart) {
     }
     int year = 0, month = 0, day = 0, hour = 0, minute = 0;
     int y_tmp, M_tmp, d_tmp, h_tmp, m_tmp; bool parseSuccess = false;
-    // --- Split timestamp into components depending on total length --
-    if (actualTimestampLength == TIMESTAMP_LENGTH_SHORT) {
+    // --- Split timestamp into components depending on total length ---
+    if (actualTimestampLength == TIMESTAMP_LENGTH_SHORT) {          // YMMDDHHMM
         if (sscanf(extractedTimestamp, "%1d%2d%2d%2d%2d", &y_tmp, &M_tmp, &d_tmp, &h_tmp, &m_tmp) == 5) {
-            year = y_tmp; month = M_tmp; day = d_tmp; hour = h_tmp; minute = m_tmp; parseSuccess = true; }
-    } else if (actualTimestampLength == TIMESTAMP_LENGTH_LONG_SS) {
-        char yrStr[2] = { extractedTimestamp[3], '\0' }; year = atoi(yrStr);
-        if (sscanf(extractedTimestamp, "%*4d%2d%2d%2d%2d%*2d", &M_tmp, &d_tmp, &h_tmp, &m_tmp) == 4) {
-             month = M_tmp; day = d_tmp; hour = h_tmp; minute = m_tmp; parseSuccess = true; }
-    } else if (actualTimestampLength == TIMESTAMP_LENGTH_LONG_YY) {
-         char yrStr[2] = { extractedTimestamp[1], '\0' }; year = atoi(yrStr);
-         if (sscanf(extractedTimestamp, "%*1d%1d%2d%2d%2d%2d", &y_tmp, &M_tmp, &d_tmp, &h_tmp, &m_tmp) == 5) {
-             month = M_tmp; day = d_tmp; hour = h_tmp; minute = m_tmp; parseSuccess = true; }
+            year = resolveYearFromLastDigit(y_tmp); parseSuccess = true; }
+    } else if (actualTimestampLength == TIMESTAMP_LENGTH_LONG_SS) { // YYYYMMDDHHMMSS
+        if (sscanf(extractedTimestamp, "%4d%2d%2d%2d%2d%*2d", &y_tmp, &M_tmp, &d_tmp, &h_tmp, &m_tmp) == 5) {
+            year = y_tmp; parseSuccess = true; }
+    } else if (actualTimestampLength == TIMESTAMP_LENGTH_LONG_YY) { // YYMMDDHHMM
+        if (sscanf(extractedTimestamp, "%2d%2d%2d%2d%2d", &y_tmp, &M_tmp, &d_tmp, &h_tmp, &m_tmp) == 5) {
+            year = 2000 + y_tmp; parseSuccess = true; }
     }
+    if (parseSuccess) { month = M_tmp; day = d_tmp; hour = h_tmp; minute = m_tmp; }
     if (!parseSuccess) {
         printDebuglnPGM(F("Error: Failed to parse timestamp components."));
         sendNotificationPGM(F("Error: Timestamp parsing failed.")); return;
     }
     // --- Validate timestamp components ---
-    if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-        printDebuglnPGM(F("Error: Invalid timestamp values (MM/DD/HH/mm out of range)."));
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        printDebuglnPGM(F("Error: Invalid timestamp values (out of range)."));
         sendNotificationPGM(F("Error: Invalid timestamp values.")); return;
     }
+    // Compare as real minutes so hour/day/month boundaries don't break the check
     long currentTime = getTimeCode();
-    long receivedTime = formatTime(year,month,day,hour,minute);
-    printDebugPGM(F("Current Timecode (Local Adjusted): ")); ltoa(currentTime, lenStr, 10); printDebugln(lenStr);
-    printDebugPGM(F("Received Timecode (Parsed):      ")); ltoa(receivedTime, lenStr, 10); printDebugln(lenStr);
-    if (abs(currentTime - receivedTime) > 5) {
+    long receivedTime = minutesSince2000(year, month, day, hour, minute);
+    char numStr[12]; // Big enough for any long, sign and terminator
+    printDebugPGM(F("Current time (min since 2000, local): ")); ltoa(currentTime, numStr, 10); printDebugln(numStr);
+    printDebugPGM(F("Received time (min since 2000):       ")); ltoa(receivedTime, numStr, 10); printDebugln(numStr);
+    long timeDiff = currentTime - receivedTime;
+    if (timeDiff < 0) timeDiff = -timeDiff;
+    if (timeDiff > MAX_TIME_DIFF_MINUTES) {
         printDebuglnPGM(F("Error: Timestamp too old or in the future."));
         sendNotificationPGM(F("Error: Timestamp invalid (time diff).")); return;
     }
@@ -475,15 +486,13 @@ long getTimeCode() {
     if (pmFlag && currentHourRtc != 12) currentHourRtc += 12; 
     if (!pmFlag && currentHourRtc == 12) currentHourRtc = 0; 
   }
-  int currentHourAdjusted = currentHourRtc; int currentDayAdjusted = currentDayRtc;
-  int currentMonthAdjusted = currentMonthRtc; int currentYearAdjusted = currentYearRtc;
+  // The RTC holds local standard time; add an hour during DST.
+  // Working in minutes means the extra hour rolls over days and months correctly.
+  long minutes = minutesSince2000(2000 + currentYearRtc, currentMonthRtc, currentDayRtc, currentHourRtc, currentMinuteRtc);
   if (ENABLE_DST && isDST()) {
-    currentHourAdjusted += 1; 
-    if (currentHourAdjusted > 23) { 
-      currentHourAdjusted = 0; currentDayAdjusted += 1; 
-    }
+    minutes += 60;
   }
-  return formatTime(currentYearAdjusted % 10,currentMonthAdjusted,currentDayAdjusted,currentHourAdjusted,currentMinuteRtc);
+  return minutes;
 }
 
 // syncTimeFromGPS - Called to sync the RTC to the GPS module.
@@ -525,13 +534,28 @@ void syncTimeFromGPS() {
             printDebugln(buf);
           }
 
-          // Timezone/DST adjustment logic (same as before, simple version)
+          // Convert UTC to local standard time (DST is applied later, in getTimeCode)
           int gpsHour = gps.time.hour(); int gpsDay = gps.date.day();
           int gpsMonth = gps.date.month(); int gpsYear = gps.date.year();
           int adjustedHour = gpsHour + (TIMEZONE_OFFSET_SECONDS / 3600);
-          // Basic rollover handling (same as before)
-          if (adjustedHour < 0) { adjustedHour += 24; gpsDay--; /* Needs more logic */ printDebuglnPGM(F("Warning: Date rollover (-)")); }
-          else if (adjustedHour >= 24) { adjustedHour -= 24; gpsDay++; /* Needs more logic */ printDebuglnPGM(F("Warning: Date rollover (+)")); }
+          // Roll the date back or forward, including month and year boundaries
+          if (adjustedHour < 0) {
+            adjustedHour += 24;
+            gpsDay--;
+            if (gpsDay < 1) {
+              gpsMonth--;
+              if (gpsMonth < 1) { gpsMonth = 12; gpsYear--; }
+              gpsDay = daysInMonth(gpsYear, gpsMonth);
+            }
+          } else if (adjustedHour >= 24) {
+            adjustedHour -= 24;
+            gpsDay++;
+            if (gpsDay > daysInMonth(gpsYear, gpsMonth)) {
+              gpsDay = 1;
+              gpsMonth++;
+              if (gpsMonth > 12) { gpsMonth = 1; gpsYear++; }
+            }
+          }
 
 
           // Set RTC (same as before)
@@ -753,13 +777,32 @@ void handleTheftDetection() {
 // -----------------------------------------------------------------------------
 // UTILITY FUNCTIONS
 // -----------------------------------------------------------------------------
-// Format time
-long formatTime(byte year, byte month, byte day, byte hour, byte minute){
-  long formattedTime = year * 100 + month; 
-  formattedTime = formattedTime * 100 + day;
-  formattedTime = formattedTime * 100 + hour; 
-  formattedTime = formattedTime * 100 + minute;
-  return formattedTime;
+// Number of days in a month (2000-2099: every 4th year is a leap year)
+byte daysInMonth(int year, byte month) {
+  static const byte DAYS[12] PROGMEM = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (month < 1 || month > 12) return 31;
+  if (month == 2 && (year % 4) == 0) return 29;
+  return pgm_read_byte(&DAYS[month - 1]);
+}
+
+// Minutes since 2000-01-01 00:00 (valid for 2000-2099).
+// Comparing these handles hour, day, month and year boundaries correctly.
+long minutesSince2000(int year, byte month, byte day, byte hour, byte minute) {
+  long days = (long)(year - 2000) * 365 + (year - 2000 + 3) / 4; // +1 per leap year before this one
+  for (byte m = 1; m < month; m++) {
+    days += daysInMonth(year, m);
+  }
+  days += day - 1;
+  return (days * 24 + hour) * 60 + minute;
+}
+
+// Turn a 1-digit year (from the YMMDDHHMM format) into the full year closest to the RTC's year
+int resolveYearFromLastDigit(int lastDigit) {
+  int rtcYear = 2000 + rtc.getYear();
+  int year = rtcYear - (rtcYear % 10) + lastDigit;
+  if (year > rtcYear + 5) year -= 10;
+  else if (year < rtcYear - 5) year += 10;
+  return year;
 }
 
 void safeStringCopy(char *dest, const char *source, int destSize) {

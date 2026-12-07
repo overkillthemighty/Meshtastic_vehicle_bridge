@@ -39,6 +39,7 @@ An Arduino Pro Mini sits between a Meshtastic node (Heltec V3) and a Fortin EVO 
 | 10 (RX) / 11 (TX) | Fortin EVO serial (9600 baud) |
 | 4 | GPS module TX (listen only) |
 | A4 (SDA) / A5 (SCL) | DS3231 |
+| 5 | Leave unconnected (dummy TX for the GPS port) |
 | A0 | Leave unconnected (used to seed the random generator) |
 | LED_BUILTIN (13) | Status blinks |
 
@@ -78,7 +79,7 @@ THEFT,<timestamp>     (placeholder, does nothing yet)
 | 10 | `YYMMDDHHMM` | `2506140830` |
 | 14 | `YYYYMMDDHHMMSS` | `20250614083000` |
 
-A command is accepted only if its timestamp is within about 5 minutes of the RTC.
+A command is accepted only if its timestamp is within 5 minutes of the RTC (adjusted for DST).
 
 ### Clock and maintenance commands
 
@@ -86,7 +87,7 @@ A command is accepted only if its timestamp is within about 5 minutes of the RTC
 |---|---|
 | `SYNC` | Reads time from the GPS for up to 10 s and sets the RTC |
 | `MANSYNC` | Replies `NONCE,<16 chars>` for setting the clock manually |
-| `SETTIME,YYYYMMDDHHMMSS,<nonce>` | Sets the RTC using the nonce from `MANSYNC` (currently broken, see below) |
+| `SETTIME,YYYYMMDDHHMMSS,<nonce>` | Sets the RTC to local **standard** time using the nonce from `MANSYNC` |
 | `DEBUG` | Turns verbose debug output on or off (saved in EEPROM) |
 
 ## Security model
@@ -97,17 +98,11 @@ A command is accepted only if its timestamp is within about 5 minutes of the RTC
 
 ## Known issues
 
-These came up in a code review and have not been fixed yet:
-
-1. **`SETTIME` always fails.** The text after the command is cut to 15 characters before parsing, so the nonce never arrives and the check always fails. Fix: make `timestampPartBuffer` large enough for `14 + 1 + 16` characters.
-2. **Commands near the top of the hour are rejected.** The freshness check subtracts `YMMDDHHMM` values as plain numbers, so 10:59 vs 11:00 counts as a difference of 41, not 1. Fix: convert both times to minutes before comparing.
-3. **GPS sync can write an invalid date.** Converting UTC to local time moves the day back without adjusting the month or year. Between 00:00 and 07:00 UTC on the 1st of a month, the RTC gets day `0`.
-4. **SETTIME and DST disagree.** GPS sync stores local *standard* time in the RTC, and `getTimeCode()` adds an hour during DST. If you set the clock with `SETTIME` using DST time, every command will be off by an hour. DST also switches at midnight, not at 2 AM.
-5. **Debug is on with a fresh chip.** A blank ATmega's EEPROM reads `0xFF`, which counts as debug enabled. Debug output goes to the same serial port as the Heltec, so it gets broadcast on the mesh. Send `DEBUG` once to turn it off.
-6. **`SoftwareSerial gpsSerial(4, -1)`.** `-1` is not a valid pin. SoftwareSerial calls `pinMode` and `digitalWrite` on it, which reads past the end of the pin lookup table. Use an unused real pin as the dummy TX.
-7. **Weak nonce randomness.** `randomSeed(analogRead(A0))` is called each time, so there are at most 1024 possible nonces.
-8. **Replays within the window are accepted.** Storing the last accepted timestamp and requiring each new one to be newer would close this.
-9. **The EVO command strings are untested placeholders.** The sketch sends plain text such as `START\n` to the EVO. Check this against your EVO module's actual serial protocol. The original design planned to use [EvoLink](https://github.com/psychogenic/EvoLink).
+1. **Set the clock to standard time.** The RTC stores local *standard* time, and the sketch adds an hour during DST. If you set the clock with `SETTIME` during DST, use standard time (one hour behind the wall clock). `SYNC` handles this for you. DST also switches at midnight, not at 2 AM.
+2. **Weak nonce randomness.** `randomSeed(analogRead(A0))` is called each time, so there are at most 1024 possible nonces.
+3. **Replays within the window are accepted.** Storing the last accepted timestamp and requiring each new one to be newer would close this.
+4. **The EVO command strings are untested placeholders.** The sketch sends plain text such as `START` (plus a line ending) to the EVO. Check this against your EVO module's actual serial protocol. The original design planned to use [EvoLink](https://github.com/psychogenic/EvoLink).
+5. **Theft detection** is a placeholder.
 
 ## Repository layout
 
@@ -115,3 +110,7 @@ These came up in a code review and have not been fixed yet:
 TruckDuino_Reloaded/TruckDuino_Reloaded.ino   the sketch
 docs/DESIGN.md                                original design notes
 ```
+
+## License
+
+[MIT](LICENSE)
