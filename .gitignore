@@ -1,0 +1,9 @@
+# Original design notes (converted to docs/DESIGN.md)
+*.docx
+~$*
+
+# Build output
+build/
+*.hex
+*.elf
+.vscode/
