@@ -31,7 +31,45 @@ const int MAX_ARGS_PART_LEN = 14 + 1 + NONCE_LENGTH; // Everything after the com
 const long MAX_TIME_DIFF_MINUTES = 5; // Commands must be within this many minutes of the RTC
 const int MAX_STATUS_RESPONSE_LEN = 30; // Max expected length for Evo status response
 const int MAX_NOTIFICATION_LEN = MAX_STATUS_RESPONSE_LEN + 20; // Max length for outgoing notifications
-const int debugEnabledAddress = 0; // Choose an appropriate address
+const int debugEnabledAddress = 0; // EEPROM address of the debug on/off flag
+const int theftWatchAddress = 1;   // EEPROM address of the theft-watch on/off flag
+
+// -----------------------------------------------------------------------------
+// FORTIN EVO-ALL DATA-LINK CODES
+// -----------------------------------------------------------------------------
+// From the reverse-engineered EvoLink project (https://github.com/psychogenic/EvoLink).
+// Not verified against a live module yet.
+// Commands we send:
+const byte EVO_LOCK            = 0x10;
+const byte EVO_UNLOCK          = 0x11;
+const byte EVO_PARKLIGHT_ON    = 0x1B;
+const byte EVO_PARKLIGHT_OFF   = 0x1C;
+const byte EVO_PING_REQUEST    = 0x41;
+const byte EVO_REQ_INPUT       = 0x45; // Reply: status bitmask
+const byte EVO_WAKEUP          = 0x46; // Must precede a command
+const byte EVO_REMOTE_START    = 0x47;
+const byte EVO_REMOTE_STOP     = 0x48;
+// Events the EVO sends:
+const byte EVO_EVT_STARTER_ON     = 0x3A;
+const byte EVO_EVT_STARTER_OFF    = 0x3B;
+const byte EVO_EVT_UNLOCK_DISARM  = 0x3C;
+const byte EVO_EVT_DOOR_OPENED    = 0x50;
+const byte EVO_EVT_HOOD_OPENED    = 0x52;
+const byte EVO_EVT_TRUNK_OPENED   = 0x54;
+const byte EVO_EVT_TACH_ON        = 0x5A;
+const byte EVO_EVT_VSS_OVER_15MPH = 0x5D;
+const byte EVO_EVT_SHOCK          = 0x5E;
+const byte EVO_EVT_ALARM_PREWARN  = 0x5F;
+const byte EVO_EVT_PING           = 0x60;
+const byte EVO_EVT_PONG           = 0x61;
+const byte EVO_EVT_TILT           = 0x62;
+const byte EVO_EVT_KEY_IN         = 0x67;
+// Timing
+const unsigned long EVO_WAKE_DELAY_MS       = 100;  // Pause after the wake-up byte (a guess; tune if commands are missed)
+const unsigned long EVO_RESPONSE_MIN_MS     = 105;  // A reply arrives no sooner than this after a request
+const unsigned long EVO_RESPONSE_TIMEOUT_MS = 1000; // Give up waiting for a reply after this
+const unsigned long LIGHTS_FLASH_MS         = 5000; // How long LIGHTS keeps the parking lights on
+const unsigned long ALERT_MIN_INTERVAL_MS   = 15000; // At most one theft alert this often
 
 // Timestamp format lengths (remain the same)
 const int TIMESTAMP_LENGTH_SHORT = 9;        // YMMDDHHMM
@@ -70,6 +108,7 @@ TinyGPSPlus gps;
 
 bool gpsActive = false;
 bool debugEnabled = false;
+bool theftWatch = false; // When on, door/shock/tilt/motion events are sent as alerts
 
 // Nonce (Use char array instead of String)
 char currentNonce[NONCE_LENGTH + 1] = ""; // +1 for null terminator
@@ -84,12 +123,16 @@ char notificationBuffer[MAX_NOTIFICATION_LEN + 1];
 // FUNCTION PROTOTYPES
 // -----------------------------------------------------------------------------
 void processCommand(const char * cmdPart, const char * tsPart); // Modified signature
-void handleRemoteStart();
-void handleLock();
-void handleUnlock();
-void handleParkingLights();
+bool evoSend(byte code);
+int evoRequest(byte code);
+void pollEvo();
+void handleEvoEvent(byte b);
+void sendAlert(const __FlashStringHelper * message);
+void handleEvoCommand(byte code, const __FlashStringHelper * sentMessage);
+void handleFlashLights();
 void handleStatusCheck();
-void handleTheftDetection();
+void handlePing();
+void setTheftWatch(bool on);
 void sendNotification(const char * message); // Use const char*
 void sendNotificationPGM(const __FlashStringHelper * message); // For F() macro strings
 void printDebug(const char * message);
@@ -120,8 +163,10 @@ void setup() {
   // A blank ATmega EEPROM reads 0xFF, so only an explicit 1 means "on".
   // Debug output shares the Heltec serial port and would be broadcast on the mesh.
   debugEnabled = (EEPROM.read(debugEnabledAddress) == 1);
-  printDebugPGM(F("Debug Enabled State: "));
-  Serial.println(debugEnabled); //prints either 1 or 0
+  printDebuglnPGM(F("Debug output enabled."));
+
+  theftWatch = (EEPROM.read(theftWatchAddress) == 1);
+  if (theftWatch) { Serial.println(F("Theft watch is ON.")); }
 
   evoSerial.begin(9600);
   printDebuglnPGM(F("Evo Serial Initialized."));
@@ -155,12 +200,7 @@ void loop() {
     processIncomingByte(Serial.read());
   }
 
-  while (evoSerial.available() > 0) {
-      char incomingEvo = evoSerial.read();
-      if(debugEnabled) {
-          Serial.print(incomingEvo); // Echo byte by byte
-      }
-  }
+  pollEvo(); // Events from the EVO (door opened, remote start running, ...)
 
   delay(10);
 }
@@ -366,6 +406,12 @@ void processCommand(const char * cmdPart, const char * tsPart) {
         return; // Handled MANSYNC
     }
 
+    if (strcmp(cmdPart, "PING") == 0) {
+        // Harmless link test, so no timestamp needed (handy before the clock is set)
+        handlePing();
+        return;
+    }
+
     // --- Handle SETTIME which has a specific timestamp/nonce format ---
     // (Rest of the function is identical to the previous version...)
     if (strcmp(cmdPart, "SETTIME") == 0) {
@@ -459,12 +505,16 @@ void processCommand(const char * cmdPart, const char * tsPart) {
 
     // --- Timestamp is Valid - Process the specific command ---
     printDebugPGM(F("Timestamp valid. Processing command: ")); printDebugln(cmdPart);
-    if (strcmp(cmdPart, "START") == 0) { handleRemoteStart(); }
-    else if (strcmp(cmdPart, "LOCK") == 0) { handleLock(); }
-    else if (strcmp(cmdPart, "UNLOCK") == 0) { handleUnlock(); }
-    else if (strcmp(cmdPart, "LIGHTS") == 0) { handleParkingLights(); }
-    else if (strcmp(cmdPart, "STATUS") == 0) { handleStatusCheck(); }
-    else if (strcmp(cmdPart, "THEFT") == 0) { handleTheftDetection(); }
+    if      (strcmp(cmdPart, "START") == 0)     { handleEvoCommand(EVO_REMOTE_START,  F("Remote start sent.")); }
+    else if (strcmp(cmdPart, "STOP") == 0)      { handleEvoCommand(EVO_REMOTE_STOP,   F("Remote stop sent.")); }
+    else if (strcmp(cmdPart, "LOCK") == 0)      { handleEvoCommand(EVO_LOCK,          F("Lock sent.")); }
+    else if (strcmp(cmdPart, "UNLOCK") == 0)    { handleEvoCommand(EVO_UNLOCK,        F("Unlock sent.")); }
+    else if (strcmp(cmdPart, "LIGHTSON") == 0)  { handleEvoCommand(EVO_PARKLIGHT_ON,  F("Parking lights on.")); }
+    else if (strcmp(cmdPart, "LIGHTSOFF") == 0) { handleEvoCommand(EVO_PARKLIGHT_OFF, F("Parking lights off.")); }
+    else if (strcmp(cmdPart, "LIGHTS") == 0)    { handleFlashLights(); }
+    else if (strcmp(cmdPart, "STATUS") == 0)    { handleStatusCheck(); }
+    else if (strcmp(cmdPart, "THEFTON") == 0)   { setTheftWatch(true); }
+    else if (strcmp(cmdPart, "THEFTOFF") == 0)  { setTheftWatch(false); }
     else {
         printDebuglnPGM(F("Unknown command after timestamp validation."));
         sendNotificationPGM(F("Unknown command received."));
@@ -688,90 +738,155 @@ bool isDST() {
 
 
 // -----------------------------------------------------------------------------
-// EVO COMMAND HANDLERS (Using F() macro)
+// FORTIN EVO DATA-LINK
 // -----------------------------------------------------------------------------
-void handleRemoteStart() {
-  if (gpsActive) { printDebuglnPGM(F("Skipping Evo command: GPS Active")); return; }
-  printDebuglnPGM(F("Sending Remote Start command to Evo..."));
-  evoSerial.println(F("START")); // Use F() macro
-  sendNotificationPGM(F("Remote Start command sent."));
-  blinkStatusLed(3, 150);
+// The EVO-All talks in single bytes at 9600 baud: no framing, no checksum.
+// Wake it with EVO_WAKEUP, then send one command byte. Requests that return
+// data (status, ping) get a single byte back after at least ~105 ms.
+// The EVO also sends single-byte events on its own (door opened, shock, ...).
+
+// Send a wake-up byte followed by one command byte. Returns false if the EVO port is busy.
+bool evoSend(byte code) {
+  if (gpsActive) { printDebuglnPGM(F("Skipping EVO command: GPS active")); return false; }
+  pollEvo(); // Handle anything the EVO already sent so it isn't mistaken for a reply
+  evoSerial.write(EVO_WAKEUP);
+  delay(EVO_WAKE_DELAY_MS);
+  pollEvo();
+  evoSerial.write(code);
+  if (debugEnabled) {
+    printDebugPGM(F("EVO <- 0x")); Serial.println(code, HEX);
+  }
+  return true;
 }
 
-void handleLock() {
-    if (gpsActive) { printDebuglnPGM(F("Skipping Evo command: GPS Active")); return; }
-  printDebuglnPGM(F("Sending Lock command to Evo..."));
-  evoSerial.println(F("LOCK")); // Use F() macro
-  sendNotificationPGM(F("Lock command sent."));
-  blinkStatusLed(1, 500);
+// Send a request and wait for its one-byte reply. Returns the byte, or -1 on timeout.
+// Bytes that arrive before the reply window opens are treated as ordinary events.
+int evoRequest(byte code) {
+  if (!evoSend(code)) return -1;
+  unsigned long start = millis();
+  while (millis() - start < EVO_RESPONSE_TIMEOUT_MS) {
+    if (evoSerial.available() > 0) {
+      byte b = evoSerial.read();
+      if (millis() - start < EVO_RESPONSE_MIN_MS) {
+        handleEvoEvent(b);
+      } else {
+        if (debugEnabled) { printDebugPGM(F("EVO reply 0x")); Serial.println(b, HEX); }
+        return b;
+      }
+    }
+  }
+  printDebuglnPGM(F("EVO: no reply."));
+  return -1;
 }
 
-void handleUnlock() {
-    if (gpsActive) { printDebuglnPGM(F("Skipping Evo command: GPS Active")); return; }
-  printDebuglnPGM(F("Sending Unlock command to Evo..."));
-  evoSerial.println(F("UNLOCK")); // Use F() macro
-  sendNotificationPGM(F("Unlock command sent."));
-  blinkStatusLed(1, 250);
+// Process any bytes the EVO has sent
+void pollEvo() {
+  while (evoSerial.available() > 0) {
+    handleEvoEvent(evoSerial.read());
+  }
 }
 
-void handleParkingLights() {
-    if (gpsActive) { printDebuglnPGM(F("Skipping Evo command: GPS Active")); return; }
-  printDebuglnPGM(F("Sending Parking Lights command to Evo..."));
-  evoSerial.println(F("LIGHTS")); // Use F() macro
-  sendNotificationPGM(F("Parking Lights command sent."));
-  blinkStatusLed(2, 100);
+// Send an alert over the mesh, at most one per ALERT_MIN_INTERVAL_MS so a
+// rattling door or shock sensor can't flood the channel.
+void sendAlert(const __FlashStringHelper * message) {
+  static unsigned long lastAlertMs = 0;
+  static bool alertSent = false;
+  if (alertSent && millis() - lastAlertMs < ALERT_MIN_INTERVAL_MS) {
+    printDebugPGM(F("Alert suppressed (rate limit): ")); printDebuglnPGM(message);
+    return;
+  }
+  lastAlertMs = millis();
+  alertSent = true;
+  Serial.print(F("ALERT: "));
+  Serial.println(message);
 }
 
-// handleStatusCheck (Using char array for response)
+// Act on an unsolicited byte from the EVO
+void handleEvoEvent(byte b) {
+  if (debugEnabled) { printDebugPGM(F("EVO -> 0x")); Serial.println(b, HEX); }
+
+  // Always reported: confirms whether a remote start actually happened
+  switch (b) {
+    case EVO_EVT_STARTER_ON:  sendNotificationPGM(F("Engine running (remote start).")); return;
+    case EVO_EVT_STARTER_OFF: sendNotificationPGM(F("Remote start ended."));            return;
+  }
+
+  // Reported only while theft watch is on
+  if (!theftWatch) return;
+  switch (b) {
+    case EVO_EVT_DOOR_OPENED:     sendAlert(F("Door opened"));              break;
+    case EVO_EVT_HOOD_OPENED:     sendAlert(F("Hood opened"));              break;
+    case EVO_EVT_TRUNK_OPENED:    sendAlert(F("Trunk opened"));             break;
+    case EVO_EVT_UNLOCK_DISARM:   sendAlert(F("Vehicle unlocked/disarmed")); break;
+    case EVO_EVT_KEY_IN:          sendAlert(F("Key in ignition"));          break;
+    case EVO_EVT_TACH_ON:         sendAlert(F("Engine started"));           break;
+    case EVO_EVT_VSS_OVER_15MPH:  sendAlert(F("Vehicle moving over 15 mph")); break;
+    case EVO_EVT_SHOCK:           sendAlert(F("Shock sensor triggered"));   break;
+    case EVO_EVT_ALARM_PREWARN:   sendAlert(F("Alarm pre-warning"));        break;
+    case EVO_EVT_TILT:            sendAlert(F("Tilt sensor triggered"));    break;
+    default: break; // Other events are only shown in debug output
+  }
+}
+
+// -----------------------------------------------------------------------------
+// EVO COMMAND HANDLERS
+// -----------------------------------------------------------------------------
+void handleEvoCommand(byte code, const __FlashStringHelper * sentMessage) {
+  if (evoSend(code)) {
+    sendNotificationPGM(sentMessage);
+    blinkStatusLed(2, 150);
+  } else {
+    sendNotificationPGM(F("Error: EVO busy, command not sent."));
+  }
+}
+
+// Turn the parking lights on for a few seconds to help find the vehicle
+void handleFlashLights() {
+  if (!evoSend(EVO_PARKLIGHT_ON)) { sendNotificationPGM(F("Error: EVO busy, command not sent.")); return; }
+  sendNotificationPGM(F("Flashing parking lights."));
+  unsigned long start = millis();
+  while (millis() - start < LIGHTS_FLASH_MS) { pollEvo(); delay(10); }
+  evoSend(EVO_PARKLIGHT_OFF);
+}
+
+// Ask the EVO for its input status and report it.
+// Reply bits: 0 door, 1 hood, 2 trunk, 3 tach (engine running), 4 handbrake, 5 brake.
 void handleStatusCheck() {
-    if (gpsActive) { printDebuglnPGM(F("Skipping Evo command: GPS Active")); return; }
-    printDebuglnPGM(F("Requesting status from Evo..."));
-    evoSerial.println(F("STATUS?")); // Use F() macro
-
-    char statusResponse[MAX_STATUS_RESPONSE_LEN + 1];
-    int responsePos = 0;
-    statusResponse[0] = '\0'; // Clear buffer initially
-
-    unsigned long statusStartTime = millis();
-    const unsigned long statusTimeout = 2000;
-
-    while (millis() - statusStartTime < statusTimeout) {
-        if (evoSerial.available() > 0) {
-            char c = evoSerial.read();
-            if (c == '\n' || c == '\r') { // Treat newline or CR as terminator
-                if (responsePos > 0) break; // Exit loop if we have content and see terminator
-                else continue; // Ignore leading terminators
-            }
-            // Add character if buffer has space (leave room for null)
-            if (responsePos < MAX_STATUS_RESPONSE_LEN) {
-                statusResponse[responsePos++] = c;
-                statusResponse[responsePos] = '\0'; // Keep it null-terminated
-            } else {
-                // Buffer full, stop reading this response line
-                printDebuglnPGM(F("Warning: Evo status response exceeded buffer."));
-                break;
-            }
-        }
-    }
-    // statusResponse now holds the trimmed response (up to MAX_STATUS_RESPONSE_LEN)
-
-    printDebugPGM(F("Evo Status Response: ")); printDebugln(statusResponse);
-
-    if (responsePos > 0) {
-       // Construct notification using buffer
-       strcpy(notificationBuffer, "Vehicle status: ");
-       strncat(notificationBuffer, statusResponse, MAX_NOTIFICATION_LEN - strlen(notificationBuffer) - 1);
-       sendNotification(notificationBuffer);
-    } else {
-       printDebuglnPGM(F("No status response received from Evo."));
-       sendNotificationPGM(F("Vehicle status check: No response."));
-    }
+  int s = evoRequest(EVO_REQ_INPUT);
+  if (s < 0) {
+    sendNotificationPGM(F("Status: no response from EVO."));
+    return;
+  }
+  Serial.print(F("STATUS door:"));    Serial.print((s & 0x01) ? F("open") : F("closed"));
+  Serial.print(F(" hood:"));          Serial.print((s & 0x02) ? F("open") : F("closed"));
+  Serial.print(F(" trunk:"));         Serial.print((s & 0x04) ? F("open") : F("closed"));
+  Serial.print(F(" engine:"));        Serial.print((s & 0x08) ? F("on") : F("off"));
+  Serial.print(F(" handbrake:"));     Serial.print((s & 0x10) ? F("on") : F("off"));
+  Serial.print(F(" brake:"));         Serial.print((s & 0x20) ? F("on") : F("off"));
+  Serial.print(F(" watch:"));         Serial.println(theftWatch ? F("on") : F("off"));
 }
 
+// Check that the EVO is connected and answering
+void handlePing() {
+  if (!evoSend(EVO_PING_REQUEST)) { sendNotificationPGM(F("Error: EVO busy, command not sent.")); return; }
+  unsigned long start = millis();
+  while (millis() - start < EVO_RESPONSE_TIMEOUT_MS) {
+    if (evoSerial.available() > 0) {
+      byte b = evoSerial.read();
+      if (b == EVO_EVT_PING || b == EVO_EVT_PONG) {
+        sendNotificationPGM(F("EVO link OK."));
+        return;
+      }
+      handleEvoEvent(b);
+    }
+  }
+  sendNotificationPGM(F("EVO: no reply to ping."));
+}
 
-void handleTheftDetection() {
-  printDebuglnPGM(F("Theft detection logic to be implemented."));
-  sendNotificationPGM(F("Theft detection running (placeholder)."));
+void setTheftWatch(bool on) {
+  theftWatch = on;
+  EEPROM.update(theftWatchAddress, on ? 1 : 0);
+  sendNotificationPGM(on ? F("Theft watch ON.") : F("Theft watch OFF."));
 }
 
 // -----------------------------------------------------------------------------

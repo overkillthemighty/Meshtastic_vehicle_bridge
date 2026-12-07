@@ -7,7 +7,8 @@ These are the original planning notes, converted from a Word document. The sketc
 | `SYNCTIME` | `SYNC` |
 | `GETNONCE` | `MANSYNC` |
 | `COMMAND,YYYYMMDDHHMM[SS]` | Also accepts 9- and 10-digit timestamps (see README) |
-| EvoLink library | Not used. Plain text is sent to the EVO |
+| EvoLink library | Not included. The sketch sends EvoLink's byte codes directly over SoftwareSerial, because EvoLink needs the hardware serial port that the Heltec uses |
+| Theft detection (undecided source) | Uses the EVO's door, shock, tilt and motion events (`THEFTON` / `THEFTOFF`) |
 
 ---
 
