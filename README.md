@@ -1,4 +1,4 @@
-# Meshtastic Vehicle Bridge (TruckDuino)
+# Meshtastic Vehicle Bridge
 
 Control a vehicle's remote starter over a [Meshtastic](https://meshtastic.org/) LoRa mesh: remote start, lock and unlock, parking lights, and status, with no cell service or subscription.
 
@@ -56,7 +56,7 @@ The EVO-All's data link is a 4-wire connection: two wires for power and two for 
 1. Install these libraries from the Arduino Library Manager:
    - **DS3231** by NorthernWidget
    - **TinyGPSPlus** by Mikal Hart
-2. Open `TruckDuino_Reloaded/TruckDuino_Reloaded.ino`, select **Arduino Pro or Pro Mini**, and upload.
+2. Open `MeshtasticVehicleBridge/MeshtasticVehicleBridge.ino`, select **Arduino Pro or Pro Mini**, and upload.
 3. Set your time zone near the top of the sketch: `TIMEZONE_OFFSET_SECONDS` (default MST, −7 h) and `ENABLE_DST`. The DST table covers 2025–2034 using US rules.
 4. On the Heltec, configure Meshtastic:
    - Create a private channel named `serial` with a strong PSK.
@@ -142,8 +142,8 @@ If commands are ignored, try raising `EVO_WAKE_DELAY_MS` near the top of the ske
 ## Repository layout
 
 ```
-TruckDuino_Reloaded/TruckDuino_Reloaded.ino   the sketch
-docs/DESIGN.md                                original design notes
+MeshtasticVehicleBridge/MeshtasticVehicleBridge.ino   the sketch
+docs/DESIGN.md                                        original design notes
 ```
 
 ## Credits
